@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `@bugwatch/core` reports platform `react-native` when running on React Native.
 
+### Fixed
+
+- `POST /api/v1/projects/{id}/issues/_search` no longer answers 500 for the `first_seen_after`, `first_seen_before`, `last_seen_after` and `last_seen_before` filters. Values must be RFC 3339 timestamps; anything else answers 422.
+
 ## [0.4.1] - 2025-05-15
 
 ### Added

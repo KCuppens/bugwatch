@@ -374,7 +374,7 @@ fn build_filter_clauses(
         (&filters.last_seen_before, "last_seen <"),
     ] {
         if let Some(v) = opt_val {
-            query.push_str(&format!(" AND {} ${}", clause, *param_idx));
+            query.push_str(&format!(" AND {} ${}::timestamptz", clause, *param_idx));
             *param_idx += 1;
             params.push(v.clone());
         }

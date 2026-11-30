@@ -348,6 +348,22 @@ fn validate_search_filters(f: &SearchFiltersRequest) -> AppResult<()> {
         }
     }
 
+    // Date filters are bound as text and cast to timestamptz in SQL; an unparseable value
+    // would fail there with a 500, so reject it here.
+    for date in [
+        &f.first_seen_after,
+        &f.first_seen_before,
+        &f.last_seen_after,
+        &f.last_seen_before,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if chrono::DateTime::parse_from_rfc3339(date).is_err() {
+            return Err(AppError::Validation("invalid filter value".into()));
+        }
+    }
+
     Ok(())
 }
 
@@ -2355,6 +2371,51 @@ mod tests {
         let json: Value = serde_json::from_slice(&bytes).unwrap();
         assert!(json["data"].is_array());
         assert_eq!(json["pagination"]["total"], 1);
+    }
+
+    #[tokio::test]
+    async fn search_issues_filters_by_first_and_last_seen() {
+        let app = make_app().await;
+        let token = signup_and_get_token(&app, "issues_search_dates@example.com").await;
+        let (project_id, api_key) = create_project_with_key(&app, &token).await;
+        ingest_event(&app, &api_key, "evt-srch-date-001").await;
+
+        let search = |body: String| {
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/projects/{}/issues/_search", project_id))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", token))
+                .extension(axum::extract::ConnectInfo(peer()))
+                .body(Body::from(body))
+                .unwrap()
+        };
+        for (field, at, total) in [
+            ("first_seen_after", "2000-01-01T00:00:00Z", 1),
+            ("last_seen_after", "2000-01-01T00:00:00.000Z", 1),
+            ("first_seen_after", "2999-01-01T00:00:00Z", 0),
+            ("last_seen_before", "2000-01-01T00:00:00+02:00", 0),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(search(format!(r#"{{"filters":{{"{field}":"{at}"}}}}"#)))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{field}={at}");
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["pagination"]["total"], total, "{field}={at}");
+        }
+
+        let resp = app
+            .oneshot(search(
+                r#"{"filters":{"first_seen_after":"yesterday"}}"#.to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test]
