@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tracing::{error, info, Instrument};
 
-use super::notifications::{AlertPayload, NotificationService};
+use super::notifications::{AlertIssueDetail, AlertPayload, NotificationService};
 use crate::db::{
     models::{
         AlertCondition, AlertRule, Issue, Monitor, NotificationChannel, Project, ServerMetric,
@@ -352,10 +352,19 @@ impl AlertingService {
                         app_url, issue.id, project_id
                     )),
                     timestamp: chrono::Utc::now().to_rfc3339(),
-                    project_id: None,
-                    issue: None,
+                    project_id: Some(project_id.to_string()),
+                    issue: Some(AlertIssueDetail {
+                        id: issue.id.clone(),
+                        title: issue.title.clone(),
+                        status: issue.status.clone(),
+                        level: issue.level.clone(),
+                        count: issue.count,
+                        first_seen: issue.first_seen.0.to_rfc3339(),
+                        last_seen: issue.last_seen.0.to_rfc3339(),
+                        environment: issue.environment.clone(),
+                    }),
                     stack_trace: None,
-                    affected_users: None,
+                    affected_users: Some(issue.user_count),
                     frequency: None,
                 })
             }

@@ -125,10 +125,13 @@ export default function AlertsPage() {
   };
   const defaultChannelForm = {
     name: "",
-    type: "email" as "email" | "webhook" | "slack",
+    type: "email" as "email" | "webhook" | "slack" | "telegram",
     emails: "",
     webhookUrl: "",
     slackUrl: "",
+    telegramBotToken: "",
+    telegramChatId: "",
+    telegramThreadId: "",
   };
 
   const [ruleForm, setRuleForm] = useState(defaultRuleForm);
@@ -188,9 +191,14 @@ export default function AlertsPage() {
 
   // Open edit channel dialog
   function openEditChannel(channel: NotificationChannel) {
-    // The edit dialog UI only renders inputs for email/webhook/slack; other
+    // The edit dialog UI only renders inputs for email/webhook/slack/telegram; other
     // channel types (pagerduty, opsgenie) are created via their dedicated flows.
-    if (channel.channel_type !== "email" && channel.channel_type !== "webhook" && channel.channel_type !== "slack") {
+    if (
+      channel.channel_type !== "email" &&
+      channel.channel_type !== "webhook" &&
+      channel.channel_type !== "slack" &&
+      channel.channel_type !== "telegram"
+    ) {
       return;
     }
 
@@ -199,6 +207,8 @@ export default function AlertsPage() {
     let emails = "";
     let webhookUrl = "";
     let slackUrl = "";
+    let telegramChatId = "";
+    let telegramThreadId = "";
 
     if (channel.channel_type === "email" && "recipients" in cfg) {
       emails = cfg.recipients.join(", ");
@@ -209,6 +219,9 @@ export default function AlertsPage() {
       if (cfg.message_template) {
         setSlackTemplate(cfg.message_template);
       }
+    } else if (channel.channel_type === "telegram" && "chat_id" in cfg) {
+      telegramChatId = cfg.chat_id;
+      telegramThreadId = cfg.message_thread_id ? String(cfg.message_thread_id) : "";
     }
 
     setChannelForm({
@@ -217,6 +230,10 @@ export default function AlertsPage() {
       emails,
       webhookUrl,
       slackUrl,
+      // The API never returns the token; blank keeps the stored one.
+      telegramBotToken: "",
+      telegramChatId,
+      telegramThreadId,
     });
     setShowChannelDialog(true);
   }
@@ -320,6 +337,16 @@ export default function AlertsPage() {
           webhook_url: channelForm.slackUrl,
           message_template: slackTemplate,
         };
+      case "telegram": {
+        const thread = channelForm.telegramThreadId.trim();
+        return {
+          type: "telegram",
+          // "***" tells the API to keep the stored token when editing without retyping it.
+          bot_token: channelForm.telegramBotToken.trim() || "***",
+          chat_id: channelForm.telegramChatId.trim(),
+          ...(thread ? { message_thread_id: Number(thread) } : {}),
+        };
+      }
       default:
         throw new Error(`Unknown channel type: ${channelForm.type}`);
     }
@@ -430,6 +457,8 @@ export default function AlertsPage() {
         return <Globe className="h-4 w-4" />;
       case "slack":
         return <MessageSquare className="h-4 w-4" />;
+      case "telegram":
+        return <Send className="h-4 w-4" />;
       default:
         return <Bell className="h-4 w-4" />;
     }
@@ -889,7 +918,9 @@ export default function AlertsPage() {
               <Label>Type</Label>
               <Select
                 value={channelForm.type}
-                onValueChange={(v) => setChannelForm({ ...channelForm, type: v as "email" | "webhook" | "slack" })}
+                onValueChange={(v) =>
+                  setChannelForm({ ...channelForm, type: v as "email" | "webhook" | "slack" | "telegram" })
+                }
                 disabled={!!editingChannel}
               >
                 <SelectTrigger>
@@ -909,6 +940,7 @@ export default function AlertsPage() {
                       {!canUseWebhooks && <ProBadge feature="slack" showLabel={false} />}
                     </div>
                   </SelectItem>
+                  <SelectItem value="telegram">Telegram</SelectItem>
                 </SelectContent>
               </Select>
               {!canUseWebhooks && (
@@ -1074,6 +1106,41 @@ export default function AlertsPage() {
                 </div>
               </div>
             )}
+            {channelForm.type === "telegram" && (
+              <div className="space-y-4">
+                <div className="space-y-2">
+                  <Label htmlFor="telegramBotToken">Bot token</Label>
+                  <Input
+                    id="telegramBotToken"
+                    type="password"
+                    autoComplete="off"
+                    placeholder={editingChannel ? "Leave blank to keep the current token" : "123456789:AA..."}
+                    value={channelForm.telegramBotToken}
+                    onChange={(e) => setChannelForm({ ...channelForm, telegramBotToken: e.target.value })}
+                  />
+                  <p className="text-xs text-muted-foreground">From @BotFather. The bot must be a member of the chat.</p>
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="telegramChatId">Chat id</Label>
+                  <Input
+                    id="telegramChatId"
+                    placeholder="-1001234567890 or @channelname"
+                    value={channelForm.telegramChatId}
+                    onChange={(e) => setChannelForm({ ...channelForm, telegramChatId: e.target.value })}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="telegramThreadId">Topic id (optional)</Label>
+                  <Input
+                    id="telegramThreadId"
+                    inputMode="numeric"
+                    placeholder="For forum groups: the topic to post in"
+                    value={channelForm.telegramThreadId}
+                    onChange={(e) => setChannelForm({ ...channelForm, telegramThreadId: e.target.value })}
+                  />
+                </div>
+              </div>
+            )}
           </div>
           <DialogFooter className="gap-2 sm:gap-0">
             <Button
@@ -1092,7 +1159,11 @@ export default function AlertsPage() {
                 !channelForm.name ||
                 (channelForm.type === "email" && !channelForm.emails.trim()) ||
                 (channelForm.type === "webhook" && !channelForm.webhookUrl.trim()) ||
-                (channelForm.type === "slack" && !channelForm.slackUrl.trim())
+                (channelForm.type === "slack" && !channelForm.slackUrl.trim()) ||
+                (channelForm.type === "telegram" &&
+                  (!channelForm.telegramChatId.trim() ||
+                    (!editingChannel && !channelForm.telegramBotToken.trim()) ||
+                    !/^\d*$/.test(channelForm.telegramThreadId.trim())))
               }
             >
               {isSaving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}

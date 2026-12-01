@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import { Mail, Webhook, MessageSquare, Bell, Shield, Check } from 'lucide-react';
+import { Mail, Webhook, MessageSquare, Bell, Shield, Check, Send } from 'lucide-react';
 import { alertsApi, NotificationChannel } from '@/lib/api';
 import { useFeature } from '@/hooks/use-feature';
 import { ProBadge } from '@/components/pro-badge';
@@ -20,6 +20,7 @@ const CHANNEL_TYPE_META: Record<string, ChannelMeta> = {
   slack: { icon: <MessageSquare className="h-4 w-4" />, label: 'Slack' },
   pagerduty: { icon: <Bell className="h-4 w-4" />, label: 'PagerDuty', feature: 'pagerduty' },
   opsgenie: { icon: <Shield className="h-4 w-4" />, label: 'OpsGenie', feature: 'opsgenie' },
+  telegram: { icon: <Send className="h-4 w-4" />, label: 'Telegram' },
 };
 
 export function ChannelSelector({ selectedChannels, onSelect, projectId }: ChannelSelectorProps) {
