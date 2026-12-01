@@ -94,8 +94,8 @@ async function getCachedConfig(): Promise<Config | null> {
 const RETRY_METHODS = new Set(["GET"]);
 const MAX_RETRIES = 3;
 // Separate, larger attempt budget for 429s on the source map upload endpoint: the server
-// caps uploads at 600/minute per project, so a 136-file upload can hit the limit a few
-// times in a row while earlier buckets drain. Capped well below MAX_RETRIES' network/5xx budget.
+// rate limits uploads per project, and a large build (or an older server with a lower limit)
+// can hit it several times in a row. Each wait follows the server's Retry-After, capped below.
 const MAX_RATE_LIMIT_RETRIES = 10;
 const MAX_RETRY_WAIT_MS = 60_000;
 
