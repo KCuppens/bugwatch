@@ -27,7 +27,7 @@ const MAX_RELEASE_LEN: usize = 200;
 const MAX_DIST_LEN: usize = 256;
 const MAX_BUNDLE_LEN: usize = 256;
 const MAX_TEXT_FIELD_BYTES: usize = 4096;
-const RATE_LIMIT_PER_MINUTE: u32 = 60;
+const RATE_LIMIT_PER_MINUTE: u32 = 600;
 
 /// Authenticate a request by project API key (same mechanism as event ingest)
 /// and apply a per-project rate limit.

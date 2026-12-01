@@ -16,10 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `@bugwatch/core` reports platform `react-native` when running on React Native.
+- Source map upload rate limit (`POST /api/v1/sourcemaps`) raised from 60 to 600 uploads/minute per project, so a full build's source maps (e.g. 136 files) upload without hitting 429s.
+- Bumped `@bugwatch/cli` to 0.1.1.
 
 ### Fixed
 
 - `POST /api/v1/projects/{id}/issues/_search` no longer answers 500 for the `first_seen_after`, `first_seen_before`, `last_seen_after` and `last_seen_before` filters. Values must be RFC 3339 timestamps; anything else answers 422.
+- `bugwatch sourcemaps upload` no longer fails outright on HTTP 429: it retries using the server's `Retry-After` header (or the `Try again in N seconds` message), capped at 60s per wait, for up to 10 attempts per file.
 
 ## [0.4.1] - 2025-05-15
 
