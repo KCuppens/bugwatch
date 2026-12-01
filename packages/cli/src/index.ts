@@ -11,12 +11,15 @@ import { monitorsCommand } from "./commands/monitors";
 import { alertsCommand } from "./commands/alerts";
 import { sourcemapsUploadCommand } from "./commands/sourcemaps";
 
+/** Set from package.json at build time (tsup.config.ts). */
+declare const __CLI_VERSION__: string;
+
 const program = new Command();
 
 program
   .name("bugwatch")
   .description("CLI tool for setting up Bugwatch error tracking")
-  .version("0.1.0");
+  .version(__CLI_VERSION__);
 
 program
   .command("init")
