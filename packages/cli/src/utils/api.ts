@@ -93,11 +93,16 @@ async function getCachedConfig(): Promise<Config | null> {
 // PATCH endpoint would silently double-write on retry.
 const RETRY_METHODS = new Set(["GET"]);
 const MAX_RETRIES = 3;
+// Separate, larger attempt budget for 429s on the source map upload endpoint: the server
+// caps uploads at 600/minute per project, so a 136-file upload can hit the limit a few
+// times in a row while earlier buckets drain. Capped well below MAX_RETRIES' network/5xx budget.
+const MAX_RATE_LIMIT_RETRIES = 10;
+const MAX_RETRY_WAIT_MS = 60_000;
 
 function isRetryableError(method: string, status?: number): boolean {
   if (!RETRY_METHODS.has(method.toUpperCase())) return false;
-  // Retry on 5xx server errors and network failures (status undefined)
-  return status === undefined || status >= 500;
+  // Retry on 429 (rate limited), 5xx server errors, and network failures (status undefined)
+  return status === undefined || status === 429 || status >= 500;
 }
 
 /**
@@ -388,8 +393,28 @@ function extractServerMessage(text: string, status: number, statusText: string):
 }
 
 /**
+ * Parse how long to wait before retrying a 429, in milliseconds. Prefers the
+ * `Retry-After` header (seconds, as the Bugwatch server sends it); falls back to
+ * parsing "Try again in N seconds" from the JSON error body. Returns undefined
+ * when neither is present, so the caller can fall back to exponential backoff.
+ */
+function parseRetryAfterMs(response: Response, text: string): number | undefined {
+  const header = response.headers.get("retry-after");
+  if (header) {
+    const secs = Number(header);
+    if (Number.isFinite(secs) && secs >= 0) return secs * 1000;
+  }
+  const match = text.match(/try again in\s+(\d+(?:\.\d+)?)\s*seconds?/i);
+  if (match) return Number(match[1]) * 1000;
+  return undefined;
+}
+
+/**
  * Upload a source map via multipart/form-data. The endpoint is an idempotent upsert, so
- * network failures and 5xx responses are retried like GET requests.
+ * network failures and 5xx responses are retried like GET requests. 429s (the server rate
+ * limits uploads per project) get their own, larger retry budget: the wait comes from the
+ * server's `Retry-After` header or "Try again in N seconds" body, capped at 60s, falling
+ * back to exponential backoff if neither is present.
  */
 export async function uploadSourceMap(params: UploadSourceMapParams): Promise<SourceMapMeta> {
   const config = await getCachedConfig();
@@ -402,7 +427,10 @@ export async function uploadSourceMap(params: UploadSourceMapParams): Promise<So
   form.set("sourcemap", new Blob([new Uint8Array(params.sourcemap)], { type: "application/json" }), params.bundle + ".map");
 
   let lastError: Error | undefined;
-  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+  let attempt = 0;
+  let rateLimitAttempt = 0;
+  for (;;) {
+    attempt++;
     let response: Response;
     try {
       response = await fetch(url.toString(), {
@@ -419,6 +447,18 @@ export async function uploadSourceMap(params: UploadSourceMapParams): Promise<So
       throw lastError;
     }
 
+    if (response.status === 429) {
+      rateLimitAttempt++;
+      const text = await response.text().catch(() => "");
+      if (rateLimitAttempt < MAX_RATE_LIMIT_RETRIES) {
+        const waitMs = parseRetryAfterMs(response, text) ?? 500 * 2 ** (rateLimitAttempt - 1);
+        await sleep(Math.min(MAX_RETRY_WAIT_MS, Math.max(0, waitMs)));
+        attempt--; // 429s don't consume the network/5xx retry budget
+        continue;
+      }
+      throw new Error(extractServerMessage(text, response.status, response.statusText));
+    }
+
     if (!response.ok) {
       if (attempt < MAX_RETRIES && response.status >= 500) {
         await sleep(200 * 2 ** (attempt - 1));
@@ -431,6 +471,4 @@ export async function uploadSourceMap(params: UploadSourceMapParams): Promise<So
     const resp = (await response.json()) as ApiResponse<SourceMapMeta>;
     return resp.data;
   }
-
-  throw lastError ?? new Error("Request failed after retries");
 }

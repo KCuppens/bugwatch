@@ -334,6 +334,62 @@ describe("uploadSourceMap", () => {
     expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 
+  it("retries 429 using the Retry-After header, then succeeds", async () => {
+    // Retry-After: 0 keeps the test fast without needing fake timers or an injectable sleep.
+    const rateLimited = {
+      ok: false,
+      status: 429,
+      statusText: "Too Many Requests",
+      headers: new Headers({ "retry-after": "0" }),
+      text: () =>
+        Promise.resolve(JSON.stringify({ error: { message: "Rate limit exceeded. Try again in 0 seconds." } })),
+    };
+    const ok = { ok: true, status: 200, statusText: "OK", json: () => Promise.resolve({ data: { id: "sm1" } }) };
+    const fetchSpy = vi.fn().mockResolvedValueOnce(rateLimited).mockResolvedValueOnce(ok);
+    vi.stubGlobal("fetch", fetchSpy);
+
+    const result = await uploadSourceMap({ ...params, baseUrl: "https://bw.example.com" });
+    expect(result).toEqual({ id: "sm1" });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("falls back to parsing the body when there is no Retry-After header", async () => {
+    const rateLimited = {
+      ok: false,
+      status: 429,
+      statusText: "Too Many Requests",
+      headers: new Headers(),
+      text: () =>
+        Promise.resolve(JSON.stringify({ error: { message: "Rate limit exceeded. Try again in 0 seconds." } })),
+    };
+    const ok = { ok: true, status: 200, statusText: "OK", json: () => Promise.resolve({ data: { id: "sm1" } }) };
+    const fetchSpy = vi.fn().mockResolvedValueOnce(rateLimited).mockResolvedValueOnce(ok);
+    vi.stubGlobal("fetch", fetchSpy);
+
+    const result = await uploadSourceMap({ ...params, baseUrl: "https://bw.example.com" });
+    expect(result).toEqual({ id: "sm1" });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("gives up after exhausting the 429 retry budget without consuming the 5xx budget", async () => {
+    const rateLimited = {
+      ok: false,
+      status: 429,
+      statusText: "Too Many Requests",
+      headers: new Headers({ "retry-after": "0" }),
+      text: () =>
+        Promise.resolve(JSON.stringify({ error: { message: "Rate limit exceeded. Try again in 0 seconds." } })),
+    };
+    const fetchSpy = vi.fn().mockResolvedValue(rateLimited);
+    vi.stubGlobal("fetch", fetchSpy);
+
+    await expect(uploadSourceMap({ ...params, baseUrl: "https://bw.example.com" })).rejects.toThrow(
+      /rate limit exceeded/i
+    );
+    // 10 attempts: the dedicated 429 retry budget, independent of MAX_RETRIES (3) for 5xx/network.
+    expect(fetchSpy).toHaveBeenCalledTimes(10);
+  });
+
   it("rejects non-http base URLs", async () => {
     vi.stubGlobal("fetch", vi.fn());
     await expect(uploadSourceMap({ ...params, baseUrl: "file:///etc/passwd" })).rejects.toThrow(/only http and https/);
