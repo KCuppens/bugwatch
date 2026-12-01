@@ -1056,7 +1056,7 @@ export interface NotificationChannel {
   id: string;
   project_id: string;
   name: string;
-  channel_type: "email" | "webhook" | "slack" | "pagerduty" | "opsgenie";
+  channel_type: "email" | "webhook" | "slack" | "pagerduty" | "opsgenie" | "telegram";
   config: ChannelConfig;
   is_active: boolean;
   created_at: string;
@@ -1072,7 +1072,8 @@ export type ChannelConfig =
   | { url: string; secret?: string }
   | { webhook_url: string; channel?: string; message_template?: SlackMessageTemplate }
   | { routing_key: string; severity_mapping?: Record<string, string> }
-  | { api_key: string; team?: string; priority_mapping?: Record<string, string> };
+  | { api_key: string; team?: string; priority_mapping?: Record<string, string> }
+  | { bot_token: string; chat_id: string; message_thread_id?: number };
 
 export interface AlertLog {
   id: string;
@@ -1095,7 +1096,7 @@ export interface CreateAlertRuleRequest {
 
 export interface CreateChannelRequest {
   name: string;
-  channel_type: "email" | "webhook" | "slack" | "pagerduty" | "opsgenie";
+  channel_type: "email" | "webhook" | "slack" | "pagerduty" | "opsgenie" | "telegram";
   config: ChannelConfig;
 }
 

@@ -26,6 +26,56 @@ fn is_valid_email(s: &str) -> bool {
     !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
 }
 
+/// Placeholder that `ChannelResponse` returns in place of credentials. Clients send it back
+/// unchanged when they edit a channel without retyping the secret.
+const REDACTED: &str = "***";
+
+/// Bot tokens look like `123456789:AA...` (numeric bot id, colon, 35-char secret).
+fn is_valid_telegram_bot_token(token: &str) -> bool {
+    match token.split_once(':') {
+        Some((id, secret)) => {
+            !id.is_empty()
+                && id.len() <= 20
+                && id.bytes().all(|b| b.is_ascii_digit())
+                && (30..=100).contains(&secret.len())
+                && secret
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        }
+        None => false,
+    }
+}
+
+/// A numeric chat id (groups and channels are negative) or a public `@username`.
+fn is_valid_telegram_chat_id(chat_id: &str) -> bool {
+    if let Some(name) = chat_id.strip_prefix('@') {
+        return (5..=32).contains(&name.len())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    }
+    let digits = chat_id.strip_prefix('-').unwrap_or(chat_id);
+    !digits.is_empty() && digits.len() <= 20 && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn validate_telegram_config(bot_token: &str, chat_id: &str, thread: Option<i64>) -> AppResult<()> {
+    if !is_valid_telegram_bot_token(bot_token) {
+        return Err(AppError::BadRequest(
+            "Invalid Telegram bot token (expected <bot id>:<secret> from @BotFather)".to_string(),
+        ));
+    }
+    if !is_valid_telegram_chat_id(chat_id) {
+        return Err(AppError::BadRequest(
+            "Invalid Telegram chat id (expected a numeric id like -1001234567890 or @channelname)"
+                .to_string(),
+        ));
+    }
+    if thread.is_some_and(|t| t <= 0) {
+        return Err(AppError::BadRequest(
+            "Telegram topic id must be a positive number".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_channel_url(url: &str) -> AppResult<()> {
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return Err(AppError::BadRequest(
@@ -501,6 +551,7 @@ pub enum ChannelType {
     Slack,
     Pagerduty,
     Opsgenie,
+    Telegram,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -525,6 +576,13 @@ pub enum ChannelConfig {
         api_key: String,
         team: Option<String>,
         priority_mapping: Option<std::collections::HashMap<String, String>>,
+    },
+    Telegram {
+        bot_token: String,
+        chat_id: String,
+        /// Forum topic to post into; omitted for the chat's main thread.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_thread_id: Option<i64>,
     },
 }
 
@@ -557,11 +615,17 @@ impl From<NotificationChannel> for ChannelResponse {
         // Never return raw credentials to clients
         if let Some(obj) = config.as_object_mut() {
             // Exact-match keys kept from before
-            for key in &["api_key", "routing_key", "secret", "webhook_url"] {
+            for key in &[
+                "api_key",
+                "routing_key",
+                "secret",
+                "webhook_url",
+                "bot_token",
+            ] {
                 if obj.contains_key(*key) {
                     obj.insert(
                         (*key).to_string(),
-                        serde_json::Value::String("***".to_string()),
+                        serde_json::Value::String(REDACTED.to_string()),
                     );
                 }
             }
@@ -638,6 +702,7 @@ pub async fn create_channel(
             ChannelType::Slack => "slack",
             ChannelType::Pagerduty => "pagerduty",
             ChannelType::Opsgenie => "opsgenie",
+            ChannelType::Telegram => "telegram",
         }
     } else {
         let tier_str = OrganizationRepository::get_project_tier(&state.db, &project_id)
@@ -704,6 +769,7 @@ pub async fn create_channel(
                 }
                 "opsgenie"
             }
+            ChannelType::Telegram => "telegram",
         }
     };
 
@@ -714,6 +780,7 @@ pub async fn create_channel(
         (ChannelType::Slack, ChannelConfig::Slack { .. }) => {}
         (ChannelType::Pagerduty, ChannelConfig::PagerDuty { .. }) => {}
         (ChannelType::Opsgenie, ChannelConfig::OpsGenie { .. }) => {}
+        (ChannelType::Telegram, ChannelConfig::Telegram { .. }) => {}
         _ => {
             return Err(AppError::BadRequest(
                 "Channel config does not match the channel type".to_string(),
@@ -755,6 +822,15 @@ pub async fn create_channel(
     };
     if let Some(url) = url_to_check {
         validate_channel_url(url)?;
+    }
+
+    if let ChannelConfig::Telegram {
+        ref bot_token,
+        ref chat_id,
+        message_thread_id,
+    } = request.config
+    {
+        validate_telegram_config(bot_token, chat_id, message_thread_id)?;
     }
 
     let config_json = serde_json::to_string(&request.config)
@@ -802,7 +878,7 @@ pub async fn update_channel(
     State(state): State<AppState>,
     auth: EitherAuth,
     Path((project_id, channel_id)): Path<(String, String)>,
-    Json(request): Json<UpdateChannelRequest>,
+    Json(mut request): Json<UpdateChannelRequest>,
 ) -> AppResult<Json<ChannelResponse>> {
     crate::api::enforce_rate_limit(
         &state,
@@ -870,6 +946,29 @@ pub async fn update_channel(
         if let Some(url) = url_to_check {
             validate_channel_url(url)?;
         }
+    }
+
+    if let Some(ChannelConfig::Telegram {
+        ref mut bot_token,
+        ref chat_id,
+        message_thread_id,
+    }) = request.config
+    {
+        if channel.channel_type != "telegram" {
+            return Err(AppError::BadRequest(
+                "Channel config does not match the channel type".to_string(),
+            ));
+        }
+        // The edit form gets the token redacted; keep the stored one unless a new one is sent.
+        if bot_token == REDACTED {
+            *bot_token = serde_json::from_str::<serde_json::Value>(&channel.config)
+                .ok()
+                .and_then(|c| c.get("bot_token")?.as_str().map(str::to_string))
+                .ok_or_else(|| {
+                    AppError::BadRequest("Telegram bot token is required".to_string())
+                })?;
+        }
+        validate_telegram_config(bot_token, chat_id, message_thread_id)?;
     }
 
     let config_json = request
@@ -1370,6 +1469,53 @@ pub async fn test_channel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- Telegram config ----
+
+    #[test]
+    fn telegram_bot_token_shape() {
+        assert!(is_valid_telegram_bot_token(
+            "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
+        ));
+        assert!(!is_valid_telegram_bot_token("123456789"));
+        assert!(!is_valid_telegram_bot_token(
+            "abc:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
+        ));
+        assert!(!is_valid_telegram_bot_token("123456789:short"));
+        assert!(!is_valid_telegram_bot_token(
+            "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/../x"
+        ));
+        assert!(!is_valid_telegram_bot_token(REDACTED));
+    }
+
+    #[test]
+    fn telegram_chat_id_shape() {
+        assert!(is_valid_telegram_chat_id("-1005714948439"));
+        assert!(is_valid_telegram_chat_id("42"));
+        assert!(is_valid_telegram_chat_id("@timeuno_ops"));
+        assert!(!is_valid_telegram_chat_id(""));
+        assert!(!is_valid_telegram_chat_id("-"));
+        assert!(!is_valid_telegram_chat_id("@ab"));
+        assert!(!is_valid_telegram_chat_id("12&text=x"));
+    }
+
+    #[test]
+    fn telegram_config_round_trips_with_type_tag() {
+        let cfg: ChannelConfig = serde_json::from_str(
+            r#"{"type":"telegram","bot_token":"1:x","chat_id":"-100","message_thread_id":70}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            cfg,
+            ChannelConfig::Telegram {
+                message_thread_id: Some(70),
+                ..
+            }
+        ));
+        let token = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw";
+        assert!(validate_telegram_config(token, "-100", Some(70)).is_ok());
+        assert!(validate_telegram_config(token, "-100", Some(0)).is_err());
+    }
 
     // ---- is_valid_email ----
 

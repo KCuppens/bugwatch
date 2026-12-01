@@ -9,10 +9,11 @@ Notification channels define where Bugwatch delivers alert notifications. Each p
 
 ## Channel Types
 
-Bugwatch supports three channel types out of the box:
+Bugwatch supports four channel types out of the box:
 
 - **Email** -- send alerts to one or more email addresses
 - **Slack** -- post alerts to a Slack channel via an incoming webhook
+- **Telegram** -- post alerts to a Telegram chat or forum topic through your own bot
 - **Webhook** -- send structured JSON payloads to any HTTP endpoint
 
 ## Creating a Channel
@@ -82,6 +83,41 @@ Post alert notifications to a Slack channel using an incoming webhook URL.
 ```
 
 Slack notifications are formatted with contextual information including the error message, project name, and a link to the dashboard.
+
+## Telegram
+
+Post alert notifications to a Telegram chat, group, channel or forum topic through a bot you own.
+
+**Configuration:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `bot_token` | string | Yes | Bot token from [@BotFather](https://t.me/BotFather), like `123456789:AA...` |
+| `chat_id` | string | Yes | Numeric chat id (groups and channels start with `-100`) or a public `@channelname` |
+| `message_thread_id` | number | No | Forum topic to post in; omit to post in the chat's main thread |
+
+**Setting up a Telegram bot:**
+
+1. Message [@BotFather](https://t.me/BotFather), send `/newbot` and copy the token
+2. Add the bot to your group or channel (channels need it as an admin)
+3. Find the chat id, for example by forwarding a message from the chat to [@userinfobot](https://t.me/userinfobot)
+
+**Example configuration:**
+
+```json
+{
+  "type": "telegram",
+  "name": "Telegram ops",
+  "config": {
+    "type": "telegram",
+    "bot_token": "123456789:AAH...",
+    "chat_id": "-1001234567890",
+    "message_thread_id": 70
+  }
+}
+```
+
+Each message shows the alert title, the error text, event and user counts and the environment when known, and a link to the issue. The bot token is never returned by the API.
 
 ## Webhook
 

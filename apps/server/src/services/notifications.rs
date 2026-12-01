@@ -163,6 +163,15 @@ pub struct OpsGenieConfig {
     pub priority_mapping: Option<std::collections::HashMap<String, String>>,
 }
 
+/// Telegram configuration
+#[derive(Debug, Deserialize)]
+pub struct TelegramConfig {
+    pub bot_token: String,
+    pub chat_id: String,
+    #[serde(default)]
+    pub message_thread_id: Option<i64>,
+}
+
 /// Template for customizing Slack message layout
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SlackMessageTemplate {
@@ -365,6 +374,10 @@ impl NotificationService {
             }
             "opsgenie" => {
                 self.send_opsgenie(channel, payload).await?;
+                Ok(None)
+            }
+            "telegram" => {
+                self.send_telegram(channel, payload).await?;
                 Ok(None)
             }
             _ => Err(anyhow!("Unknown channel type: {}", channel.channel_type)),
@@ -1141,6 +1154,58 @@ impl NotificationService {
         Ok(())
     }
 
+    /// Send Telegram notification via the Bot API `sendMessage` method.
+    async fn send_telegram(
+        &self,
+        channel: &NotificationChannel,
+        payload: &AlertPayload,
+    ) -> Result<()> {
+        let config: TelegramConfig = serde_json::from_str(&channel.config)
+            .map_err(|e| anyhow!("Invalid Telegram config: {}", e))?;
+
+        let mut body = serde_json::json!({
+            "chat_id": config.chat_id,
+            "text": build_telegram_text(payload),
+            "parse_mode": "HTML",
+            "link_preview_options": { "is_disabled": true },
+        });
+        if let Some(thread) = config.message_thread_id {
+            body["message_thread_id"] = serde_json::json!(thread);
+        }
+
+        // The bot token is part of the URL: strip it from transport errors so it never
+        // reaches alert_logs.error_message or the logs.
+        let response = self
+            .client
+            .post(format!(
+                "https://api.telegram.org/bot{}/sendMessage",
+                config.bot_token
+            ))
+            .timeout(std::time::Duration::from_secs(15))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| anyhow!("Telegram request failed: {}", e.without_url()))?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let description = response
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|v| v.get("description")?.as_str().map(str::to_string))
+                .unwrap_or_default();
+            return Err(anyhow!(
+                "Telegram returned {}: {}",
+                status,
+                truncate_str(&description, 300)
+            ));
+        }
+
+        info!("Telegram notification sent to channel '{}'", channel.name);
+        Ok(())
+    }
+
     fn map_to_og_priority(severity: &str) -> String {
         match severity {
             "fatal" => "P1".to_string(),
@@ -1187,6 +1252,101 @@ fn slack_escape(s: &str) -> String {
         .replace('*', "\\*")
 }
 
+/// Telegram's limit is 4096 characters after entity parsing; the error text gets most of it.
+const TELEGRAM_MESSAGE_MAX_BYTES: usize = 2500;
+
+/// Telegram HTML only needs `&`, `<` and `>` escaped (plus `"` inside attributes).
+fn telegram_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Telegram message body (parse_mode HTML): what fired, the error text itself, the numbers
+/// that are known for this trigger, the top stack frames and a link to the issue.
+fn build_telegram_text(payload: &AlertPayload) -> String {
+    let icon = match payload.severity.as_str() {
+        "fatal" => "💀",
+        "error" | "critical" => "🔴",
+        "warning" => "🟠",
+        "info" => "🔵",
+        _ => "⚪",
+    };
+    let mut text = format!(
+        "{} <b>{}</b>\n<pre>{}</pre>",
+        icon,
+        telegram_escape(&payload.title),
+        telegram_escape(&truncate_str(&payload.message, TELEGRAM_MESSAGE_MAX_BYTES)),
+    );
+
+    let mut facts: Vec<String> = Vec::new();
+    if let Some(issue) = &payload.issue {
+        facts.push(format!(
+            "{} event{}",
+            issue.count,
+            if issue.count == 1 { "" } else { "s" }
+        ));
+    }
+    if let Some(users) = payload.affected_users {
+        facts.push(format!(
+            "{} user{}",
+            users,
+            if users == 1 { "" } else { "s" }
+        ));
+    }
+    if let Some(freq) = &payload.frequency {
+        facts.push(format!(
+            "{} in the last hour, {} today",
+            freq.last_hour, freq.last_day
+        ));
+    }
+    if let Some(issue) = &payload.issue {
+        if !issue.environment.is_empty() {
+            facts.push(telegram_escape(&issue.environment));
+        }
+    }
+    if !facts.is_empty() {
+        text.push_str(&format!("\n{}", facts.join(" · ")));
+    }
+
+    if let Some(frames) = &payload.stack_trace {
+        let lines: Vec<String> = frames
+            .iter()
+            .take(3)
+            .map(|f| {
+                let location = match (f.lineno, f.colno) {
+                    (Some(l), Some(c)) => format!(":{}:{}", l, c),
+                    (Some(l), None) => format!(":{}", l),
+                    _ => String::new(),
+                };
+                format!(
+                    "at {} ({}{})",
+                    f.function.as_deref().unwrap_or("<anonymous>"),
+                    f.filename.as_deref().unwrap_or("?"),
+                    location
+                )
+            })
+            .collect();
+        if !lines.is_empty() {
+            text.push_str(&format!(
+                "\n<pre>{}</pre>",
+                telegram_escape(&truncate_str(&lines.join("\n"), 600))
+            ));
+        }
+    }
+
+    match &payload.url {
+        Some(url) => text.push_str(&format!(
+            "\n{} · <a href=\"{}\">Open in Bugwatch</a>",
+            telegram_escape(&payload.project_name),
+            telegram_escape(url)
+        )),
+        None => text.push_str(&format!("\n{}", telegram_escape(&payload.project_name))),
+    }
+    text
+}
+
 /// Escape HTML special characters to prevent injection in email bodies.
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -1218,6 +1378,61 @@ pub(crate) fn compute_hmac_signature(payload: &str, secret: &str) -> Result<Stri
 mod tests {
     use super::*;
     use std::net::IpAddr;
+
+    // ── build_telegram_text ───────────────────────────────────────────────────
+
+    fn new_issue_payload() -> AlertPayload {
+        AlertPayload {
+            title: "New error in TimeUno web".to_string(),
+            message: "TypeError: Cannot read properties of undefined (reading 'name') <b>"
+                .to_string(),
+            severity: "error".to_string(),
+            project_name: "TimeUno web".to_string(),
+            trigger_type: "new_issue".to_string(),
+            trigger_id: Some("iss-1".to_string()),
+            url: Some("https://bugwatch.dev/dashboard/issues/iss-1?project=p&x=1".to_string()),
+            timestamp: "2026-12-01T22:30:03Z".to_string(),
+            project_id: Some("p".to_string()),
+            issue: Some(AlertIssueDetail {
+                id: "iss-1".to_string(),
+                title: "TypeError".to_string(),
+                status: "unresolved".to_string(),
+                level: "error".to_string(),
+                count: 1,
+                first_seen: "2026-12-01T22:30:03Z".to_string(),
+                last_seen: "2026-12-01T22:30:03Z".to_string(),
+                environment: "production".to_string(),
+            }),
+            stack_trace: None,
+            affected_users: Some(2),
+            frequency: None,
+        }
+    }
+
+    #[test]
+    fn telegram_text_shows_error_counts_and_issue_link() {
+        let text = build_telegram_text(&new_issue_payload());
+        assert_eq!(
+            text,
+            "🔴 <b>New error in TimeUno web</b>\n\
+             <pre>TypeError: Cannot read properties of undefined (reading 'name') &lt;b&gt;</pre>\n\
+             1 event · 2 users · production\n\
+             TimeUno web · <a href=\"https://bugwatch.dev/dashboard/issues/iss-1?project=p&amp;x=1\">Open in Bugwatch</a>"
+        );
+    }
+
+    #[test]
+    fn telegram_text_truncates_long_errors_within_telegram_limit() {
+        let mut payload = new_issue_payload();
+        payload.message = "é".repeat(10_000);
+        let text = build_telegram_text(&payload);
+        assert!(
+            text.chars().count() < 4096,
+            "{} chars",
+            text.chars().count()
+        );
+        assert!(text.contains("...</pre>"));
+    }
 
     // ── is_ssrf_risk ──────────────────────────────────────────────────────────
 
