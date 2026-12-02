@@ -6,7 +6,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    db::repositories::{EventRepository, IssueRepository, ProjectRepository, ReplayRepository},
+    db::repositories::{
+        EventRepository, IssueRepository, IssueUpsert, ProjectRepository, ReplayRepository,
+    },
     processing::fingerprint::{generate_fingerprint, generate_title},
     AppError, AppResult, AppState,
 };
@@ -458,7 +460,7 @@ pub async fn ingest(
     };
 
     // 8. Find or create issue
-    let (issue, is_new) = IssueRepository::find_or_create(
+    let (issue, upsert) = IssueRepository::find_or_create(
         &state.db,
         &project.id,
         &fingerprint,
@@ -467,6 +469,7 @@ pub async fn ingest(
         &event.environment,
     )
     .await?;
+    let is_new = upsert == IssueUpsert::Created;
 
     if is_new {
         tracing::debug!("Created new issue {} for project {}", issue.id, project.id);
@@ -579,10 +582,46 @@ pub async fn ingest(
             }
         }
     } else {
-        tracing::debug!(
-            "Issue {} already exists (fingerprint match) - no alert triggered",
-            issue.id
-        );
+        let regressed = upsert == IssueUpsert::Regressed;
+        let alerting = state.alerting_service.clone();
+        let project_id = project.id.clone();
+        let issue_clone = issue.clone();
+        match state.alert_semaphore.clone().try_acquire_owned() {
+            Ok(permit) => {
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Err(e) = alerting
+                        .on_existing_issue(&project_id, &issue_clone, regressed)
+                        .await
+                    {
+                        tracing::error!(
+                            issue_id = %issue_clone.id,
+                            "Failed to evaluate existing issue alerts: {}", e
+                        );
+                    }
+                });
+            }
+            Err(_) if regressed => {
+                // A regression fires once, so retry it like a new issue.
+                tokio::spawn(async move {
+                    tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+                    if let Err(e) = alerting
+                        .on_existing_issue(&project_id, &issue_clone, true)
+                        .await
+                    {
+                        tracing::error!(
+                            issue_id = %issue_clone.id,
+                            "Regression alert retry after semaphore backpressure failed: {}", e
+                        );
+                    }
+                });
+            }
+            // Spike rules are re-checked on the next event of the issue.
+            Err(_) => tracing::debug!(
+                issue_id = %issue.id,
+                "Alert semaphore full — skipping spike check for this event"
+            ),
+        }
     }
 
     Ok((

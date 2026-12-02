@@ -202,6 +202,17 @@ impl EventRepository {
         Ok(count)
     }
 
+    /// Count an issue's events timestamped at or after `since`.
+    pub async fn count_since(pool: &DbPool, issue_id: &str, since: DateTime<Utc>) -> Result<i64> {
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM events WHERE issue_id = $1 AND timestamp >= $2")
+                .bind(issue_id)
+                .bind(since)
+                .fetch_one(pool)
+                .await?;
+        Ok(count)
+    }
+
     /// Cleanup old events to prevent database bloat.
     /// Each organization's effective retention is `base_days + o.x402_extra_retention_days`,
     /// so orgs that paid for extended retention via x402 micropayments keep their events longer.

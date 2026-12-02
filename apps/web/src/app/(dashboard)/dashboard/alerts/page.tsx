@@ -325,15 +325,17 @@ export default function AlertsPage() {
     switch (channelForm.type) {
       case "email":
         return {
+          type: "email",
           recipients: channelForm.emails
             .split(",")
             .map((e) => e.trim())
             .filter(Boolean),
         };
       case "webhook":
-        return { url: channelForm.webhookUrl };
+        return { type: "webhook", url: channelForm.webhookUrl };
       case "slack":
         return {
+          type: "slack",
           webhook_url: channelForm.slackUrl,
           message_template: slackTemplate,
         };

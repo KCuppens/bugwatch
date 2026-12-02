@@ -22,7 +22,7 @@ pub use alerts::{AlertLogRepository, AlertRuleRepository, NotificationChannelRep
 pub use comments::CommentRepository;
 pub use events::EventRepository;
 pub use integrations::{IntegrationRepository, IssueLinkRepository};
-pub use issues::IssueRepository;
+pub use issues::{IssueRepository, IssueUpsert};
 pub use log_alert_rules::LogAlertRuleRepository;
 pub use log_saved_searches::LogSavedSearchRepository;
 pub use logs::{LogInsert, LogListParams, LogRepository};

@@ -1,8 +1,20 @@
 use crate::db::{models::Issue, DbPool};
 use anyhow::Result;
 use chrono::Utc;
+use sqlx::{FromRow, Row};
 use tracing::warn;
 use uuid::Uuid;
+
+/// What recording one event did to its issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueUpsert {
+    /// First event of this fingerprint.
+    Created,
+    /// The issue was resolved; this event reopened it.
+    Regressed,
+    /// The issue already existed and was not resolved.
+    Existing,
+}
 
 pub struct IssueRepository;
 
@@ -14,20 +26,24 @@ impl IssueRepository {
         title: &str,
         level: &str,
         environment: &str,
-    ) -> Result<(Issue, bool)> {
+    ) -> Result<(Issue, IssueUpsert)> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now();
 
         // Atomic upsert: INSERT or increment count on fingerprint conflict.
         // This prevents race conditions where two concurrent events with the
         // same fingerprint could both INSERT (the old SELECT-then-INSERT pattern).
-        let issue = sqlx::query_as::<_, Issue>(
+        // A resolved issue that gets a new event is reopened; `prev` reads the
+        // status from before this statement, so `regressed` says whether it was.
+        let row = sqlx::query(
             r#"
+            WITH prev AS (SELECT status FROM issues WHERE project_id = $2 AND fingerprint = $3)
             INSERT INTO issues (id, project_id, fingerprint, title, level, first_seen, last_seen, environment, count)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1)
             ON CONFLICT (project_id, fingerprint) DO UPDATE
-            SET last_seen = excluded.last_seen, count = issues.count + 1, environment = excluded.environment
-            RETURNING *
+            SET last_seen = excluded.last_seen, count = issues.count + 1, environment = excluded.environment,
+                status = CASE WHEN issues.status = 'resolved' THEN 'unresolved' ELSE issues.status END
+            RETURNING *, COALESCE((SELECT status FROM prev) = 'resolved', false) AS regressed
             "#,
         )
         .bind(&id)
@@ -40,10 +56,18 @@ impl IssueRepository {
         .bind(environment)
         .fetch_one(pool)
         .await?;
+        let issue = Issue::from_row(&row)?;
+        let regressed: bool = row.try_get("regressed")?;
 
         // count == 1 means we just created it; count > 1 means it already existed
-        let is_new = issue.count == 1;
-        Ok((issue, is_new))
+        let outcome = if issue.count == 1 {
+            IssueUpsert::Created
+        } else if regressed {
+            IssueUpsert::Regressed
+        } else {
+            IssueUpsert::Existing
+        };
+        Ok((issue, outcome))
     }
 
     pub async fn find_by_id(pool: &DbPool, id: &str) -> Result<Option<Issue>> {
@@ -584,7 +608,7 @@ mod tests {
     #[tokio::test]
     async fn find_or_create_inserts_new_issue() {
         let pool = test_any_pool().await;
-        let (issue, is_new) = IssueRepository::find_or_create(
+        let (issue, outcome) = IssueRepository::find_or_create(
             &pool,
             "proj-1",
             "fp-abc",
@@ -594,7 +618,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(is_new);
+        assert_eq!(outcome, IssueUpsert::Created);
         assert_eq!(issue.count, 1);
         assert_eq!(issue.fingerprint, "fp-abc");
     }
@@ -605,12 +629,55 @@ mod tests {
         IssueRepository::find_or_create(&pool, "proj-2", "fp-dup", "Err", "error", "prod")
             .await
             .unwrap();
-        let (issue2, is_new) =
+        let (issue2, outcome) =
             IssueRepository::find_or_create(&pool, "proj-2", "fp-dup", "Err", "error", "prod")
                 .await
                 .unwrap();
-        assert!(!is_new);
+        assert_eq!(outcome, IssueUpsert::Existing);
         assert_eq!(issue2.count, 2);
+    }
+
+    #[tokio::test]
+    async fn find_or_create_reopens_resolved_issue_once() {
+        let pool = test_any_pool().await;
+        let (issue, _) =
+            IssueRepository::find_or_create(&pool, "proj-2r", "fp-reg", "Err", "error", "prod")
+                .await
+                .unwrap();
+        IssueRepository::update_status(&pool, &issue.id, "resolved")
+            .await
+            .unwrap();
+
+        let (reopened, outcome) =
+            IssueRepository::find_or_create(&pool, "proj-2r", "fp-reg", "Err", "error", "prod")
+                .await
+                .unwrap();
+        assert_eq!(outcome, IssueUpsert::Regressed);
+        assert_eq!(reopened.status, "unresolved");
+
+        let (_, outcome) =
+            IssueRepository::find_or_create(&pool, "proj-2r", "fp-reg", "Err", "error", "prod")
+                .await
+                .unwrap();
+        assert_eq!(outcome, IssueUpsert::Existing);
+    }
+
+    #[tokio::test]
+    async fn find_or_create_keeps_ignored_issue_ignored() {
+        let pool = test_any_pool().await;
+        let (issue, _) =
+            IssueRepository::find_or_create(&pool, "proj-2i", "fp-ign", "Err", "error", "prod")
+                .await
+                .unwrap();
+        IssueRepository::update_status(&pool, &issue.id, "ignored")
+            .await
+            .unwrap();
+        let (again, outcome) =
+            IssueRepository::find_or_create(&pool, "proj-2i", "fp-ign", "Err", "error", "prod")
+                .await
+                .unwrap();
+        assert_eq!(outcome, IssueUpsert::Existing);
+        assert_eq!(again.status, "ignored");
     }
 
     #[tokio::test]

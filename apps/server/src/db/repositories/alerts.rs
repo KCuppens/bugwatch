@@ -389,6 +389,7 @@ impl AlertLogRepository {
             SELECT 1::bigint FROM alert_logs
             WHERE alert_rule_id = $1
             AND ($2 IS NULL OR trigger_id = $3)
+            AND trigger_type = $5
             AND status = 'sent'
             AND created_at > $4
             LIMIT 1
@@ -398,6 +399,7 @@ impl AlertLogRepository {
         .bind(trigger_id)
         .bind(trigger_id)
         .bind(cutoff)
+        .bind(trigger_type)
         .fetch_optional(&mut *tx)
         .await?;
 
@@ -827,6 +829,41 @@ mod tests {
             second.is_none(),
             "second claim within cooldown should be blocked"
         );
+    }
+
+    #[tokio::test]
+    async fn try_claim_cooldown_is_per_trigger_type() {
+        let pool = test_any_pool().await;
+        let rule = AlertRuleRepository::create(&pool, "proj-8b", "Cooldown", "{}", "[]")
+            .await
+            .unwrap();
+        let new_issue = AlertLogRepository::try_claim_cooldown(
+            &pool,
+            &rule.id,
+            None,
+            "new_issue",
+            Some("issue-1"),
+            "msg",
+            5,
+        )
+        .await
+        .unwrap();
+        assert!(new_issue.is_some());
+
+        // The issue was resolved and came back: its regression alert must not be
+        // swallowed by the new_issue alert of a few minutes earlier.
+        let regression = AlertLogRepository::try_claim_cooldown(
+            &pool,
+            &rule.id,
+            None,
+            "issue_regression",
+            Some("issue-1"),
+            "msg",
+            5,
+        )
+        .await
+        .unwrap();
+        assert!(regression.is_some());
     }
 
     #[tokio::test]
