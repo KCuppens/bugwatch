@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `POST /api/v1/projects/{id}/issues/_search` no longer answers 500 for the `first_seen_after`, `first_seen_before`, `last_seen_after` and `last_seen_before` filters. Values must be RFC 3339 timestamps; anything else answers 422.
 - `bugwatch sourcemaps upload` no longer fails outright on HTTP 429: it retries using the server's `Retry-After` header (or the `Try again in N seconds` message), capped at 60s per wait, for up to 10 attempts per file.
+- A new event on a resolved issue now reopens it (status `unresolved`) and fires the project's `new_issue` alert rules again as a regression ("Regression: … is back"). Ignored issues stay ignored and silent. Before, the event was counted and the issue stayed resolved with no alert.
+- `issue_frequency` ("Error spike") alert rules now fire: each event on an existing issue counts that issue's events in the rule's `window_minutes`, and alerts once the count reaches `threshold`, at most once per window per issue. Before, no code evaluated them.
+- Creating or editing an email, webhook or Slack notification channel in the dashboard no longer fails: the web app now sends the channel config's `type` tag that the API requires.
 
 ## [0.4.1] - 2025-05-15
 

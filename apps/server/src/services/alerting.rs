@@ -9,8 +9,8 @@ use crate::db::{
         AlertCondition, AlertRule, Issue, Monitor, NotificationChannel, Project, ServerMetric,
     },
     repositories::{
-        AlertLogRepository, AlertRuleRepository, IssueRepository, NotificationChannelRepository,
-        ProjectRepository, ServerRepository,
+        AlertLogRepository, AlertRuleRepository, EventRepository, IssueRepository,
+        NotificationChannelRepository, ProjectRepository, ServerRepository,
     },
     DbPool,
 };
@@ -331,7 +331,6 @@ impl AlertingService {
             project_id
         );
 
-        let app_url = self.app_url.clone();
         // 5-minute cooldown prevents duplicate alerts from SDK retries on
         // the same error (on_new_issue is fired for every ingest, not just
         // the first one that creates the issue).
@@ -340,37 +339,128 @@ impl AlertingService {
                 if level.is_none() || level.as_deref() == Some(&issue.level) =>
             {
                 tracing::debug!("Alert rule matches new_issue condition");
-                Some(AlertPayload {
-                    title: format!("New {} in {}", issue.level, project.name),
-                    message: issue.title.clone(),
-                    severity: issue.level.clone(),
-                    project_name: project.name.clone(),
-                    trigger_type: "new_issue".to_string(),
-                    trigger_id: Some(issue.id.clone()),
-                    url: Some(format!(
-                        "{}/dashboard/issues/{}?project={}",
-                        app_url, issue.id, project_id
-                    )),
-                    timestamp: chrono::Utc::now().to_rfc3339(),
-                    project_id: Some(project_id.to_string()),
-                    issue: Some(AlertIssueDetail {
-                        id: issue.id.clone(),
-                        title: issue.title.clone(),
-                        status: issue.status.clone(),
-                        level: issue.level.clone(),
-                        count: issue.count,
-                        first_seen: issue.first_seen.0.to_rfc3339(),
-                        last_seen: issue.last_seen.0.to_rfc3339(),
-                        environment: issue.environment.clone(),
-                    }),
-                    stack_trace: None,
-                    affected_users: Some(issue.user_count),
-                    frequency: None,
-                })
+                Some(self.issue_payload(
+                    &project,
+                    issue,
+                    format!("New {} in {}", issue.level, project.name),
+                    "new_issue",
+                ))
             }
             _ => None,
         })
         .await
+    }
+
+    /// Trigger alerts for an event on an issue that already existed. A
+    /// regression (the event reopened a resolved issue) fires the new_issue
+    /// rules again; every event is checked against the issue_frequency rules.
+    pub async fn on_existing_issue(
+        &self,
+        project_id: &str,
+        issue: &Issue,
+        regressed: bool,
+    ) -> Result<()> {
+        let (project, rules) = match get_project_and_rules(&self.pool, project_id).await? {
+            Some(pr) => pr,
+            None => return Ok(()),
+        };
+
+        if regressed {
+            self.evaluate_rules_and_alert(rules.clone(), Some(5), |condition| match condition {
+                AlertCondition::NewIssue { level }
+                    if level.is_none() || level.as_deref() == Some(&issue.level) =>
+                {
+                    Some(self.issue_payload(
+                        &project,
+                        issue,
+                        format!("Regression: {} in {} is back", issue.level, project.name),
+                        "issue_regression",
+                    ))
+                }
+                _ => None,
+            })
+            .await?;
+        }
+
+        // One event count per distinct window. Rules whose threshold exceeds the
+        // issue's lifetime count cannot match, so they cost no query.
+        let mut windows: Vec<u32> = Vec::new();
+        for rule in &rules {
+            if let Some(AlertCondition::IssueFrequency {
+                threshold,
+                window_minutes,
+            }) = parse_alert_condition(rule)
+            {
+                if issue.count >= i64::from(threshold) && !windows.contains(&window_minutes) {
+                    windows.push(window_minutes);
+                }
+            }
+        }
+
+        for window in windows {
+            let since = chrono::Utc::now() - chrono::Duration::minutes(i64::from(window));
+            let recent = EventRepository::count_since(&self.pool, &issue.id, since).await?;
+            // Cooldown of one window: a sustained spike alerts once per window.
+            self.evaluate_rules_and_alert(
+                rules.clone(),
+                Some(i32::try_from(window).unwrap_or(i32::MAX)),
+                |condition| match condition {
+                    AlertCondition::IssueFrequency {
+                        threshold,
+                        window_minutes,
+                    } if *window_minutes == window && recent >= i64::from(*threshold) => {
+                        Some(self.issue_payload(
+                            &project,
+                            issue,
+                            format!(
+                                "Error spike in {}: {} events in {} min",
+                                project.name, recent, window
+                            ),
+                            "issue_frequency",
+                        ))
+                    }
+                    _ => None,
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    fn issue_payload(
+        &self,
+        project: &Project,
+        issue: &Issue,
+        title: String,
+        trigger_type: &str,
+    ) -> AlertPayload {
+        AlertPayload {
+            title,
+            message: issue.title.clone(),
+            severity: issue.level.clone(),
+            project_name: project.name.clone(),
+            trigger_type: trigger_type.to_string(),
+            trigger_id: Some(issue.id.clone()),
+            url: Some(format!(
+                "{}/dashboard/issues/{}?project={}",
+                self.app_url, issue.id, project.id
+            )),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            project_id: Some(project.id.clone()),
+            issue: Some(AlertIssueDetail {
+                id: issue.id.clone(),
+                title: issue.title.clone(),
+                status: issue.status.clone(),
+                level: issue.level.clone(),
+                count: issue.count,
+                first_seen: issue.first_seen.0.to_rfc3339(),
+                last_seen: issue.last_seen.0.to_rfc3339(),
+                environment: issue.environment.clone(),
+            }),
+            stack_trace: None,
+            affected_users: Some(issue.user_count),
+            frequency: None,
+        }
     }
 
     /// Trigger alerts for a monitor going down
