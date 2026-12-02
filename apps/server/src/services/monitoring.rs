@@ -111,42 +111,23 @@ impl HealthCheckWorker {
     }
 }
 
-/// Perform a health check on a monitor
-async fn check_monitor(
-    pool: &DbPool,
+/// Delay before re-checking a monitor whose check just failed while it was up.
+const CONFIRM_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+struct ProbeOutcome {
+    status: String,
+    status_code: Option<i32>,
+    error_message: Option<String>,
+    response_time_ms: i32,
+}
+
+/// Send one request for the monitor and classify the result as up or down.
+async fn probe(
     client: &Client,
     monitor: &Monitor,
-    alerting: &AlertingService,
-) -> Result<()> {
-    // Validate URL against SSRF before making the request
-    if let Err(e) = crate::utils::validate_monitor_url(&monitor.url) {
-        warn!(
-            "Monitor '{}' has unsafe URL ({}): {}",
-            monitor.name, monitor.url, e
-        );
-        let now = chrono::Utc::now();
-        MonitorCheckRepository::create(
-            pool,
-            &monitor.id,
-            "error",
-            None,
-            None,
-            Some(&format!("URL validation failed: {}", e)),
-        )
-        .await?;
-        MonitorRepository::update_status(pool, &monitor.id, "error", now).await?;
-        return Ok(());
-    }
-
-    let now = chrono::Utc::now();
+    headers: &std::collections::HashMap<String, String>,
+) -> ProbeOutcome {
     let start = Instant::now();
-
-    // Parse headers
-    let headers: std::collections::HashMap<String, String> = serde_json::from_str(&monitor.headers)
-        .unwrap_or_else(|e| {
-            warn!(monitor_id = %monitor.id, "Failed to parse monitor headers: {}", e);
-            Default::default()
-        });
 
     // Build request
     let mut request = match monitor.method.to_uppercase().as_str() {
@@ -160,16 +141,16 @@ async fn check_monitor(
     };
 
     // Add headers (cap at 20, limit key/value to 1 KB each to prevent memory amplification)
-    for (key, value) in headers.into_iter().take(20) {
+    for (key, value) in headers.iter().take(20) {
         if key.len() > 1024 || value.len() > 1024 {
             warn!(monitor_id = %monitor.id, "Skipping oversized header '{}'", key);
             continue;
         }
-        request = request.header(&key, &value);
+        request = request.header(key, value);
     }
 
     // Add body if present
-    if let Some(ref body) = monitor.body {
+    if let Some(body) = &monitor.body {
         request = request.body(body.clone());
     }
 
@@ -208,6 +189,66 @@ async fn check_monitor(
             ("down".to_string(), None, Some(error_msg))
         }
     };
+
+    ProbeOutcome {
+        status,
+        status_code,
+        error_message,
+        response_time_ms,
+    }
+}
+
+/// Perform a health check on a monitor
+async fn check_monitor(
+    pool: &DbPool,
+    client: &Client,
+    monitor: &Monitor,
+    alerting: &AlertingService,
+) -> Result<()> {
+    // Validate URL against SSRF before making the request
+    if let Err(e) = crate::utils::validate_monitor_url(&monitor.url) {
+        warn!(
+            "Monitor '{}' has unsafe URL ({}): {}",
+            monitor.name, monitor.url, e
+        );
+        let now = chrono::Utc::now();
+        MonitorCheckRepository::create(
+            pool,
+            &monitor.id,
+            "error",
+            None,
+            None,
+            Some(&format!("URL validation failed: {}", e)),
+        )
+        .await?;
+        MonitorRepository::update_status(pool, &monitor.id, "error", now).await?;
+        return Ok(());
+    }
+
+    let now = chrono::Utc::now();
+
+    // Parse headers
+    let headers: std::collections::HashMap<String, String> = serde_json::from_str(&monitor.headers)
+        .unwrap_or_else(|e| {
+            warn!(monitor_id = %monitor.id, "Failed to parse monitor headers: {}", e);
+            Default::default()
+        });
+
+    let mut outcome = probe(client, monitor, &headers).await;
+
+    // One failed check is not an outage: a dropped connection or an edge that
+    // rewrites the request once paged on every blip. Confirm before going down.
+    if outcome.status == "down" && monitor.current_status != "down" {
+        time::sleep(CONFIRM_RETRY_DELAY).await;
+        outcome = probe(client, monitor, &headers).await;
+    }
+
+    let ProbeOutcome {
+        status,
+        status_code,
+        error_message,
+        response_time_ms,
+    } = outcome;
 
     // Record the check
     MonitorCheckRepository::create(
