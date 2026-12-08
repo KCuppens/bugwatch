@@ -853,6 +853,17 @@ export const issuesApi = {
   },
 };
 
+// Events API (resolves a client-provided event_id to its issue/project, for
+// notification deep-links that only carry the SDK's event_id).
+export const eventsApi = {
+  async resolve(eventId: string, options?: { signal?: AbortSignal }) {
+    return api.get<{ data: { event_id: string; issue_id: string; project_id: string } }>(
+      `/api/v1/events/${eventId}`,
+      options
+    );
+  },
+};
+
 // Onboarding API
 export const onboardingApi = {
   async saveProfile(profile: { role: string; use_case: string; team_size: string }) {

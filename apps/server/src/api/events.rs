@@ -1,11 +1,13 @@
 use axum::{
-    extract::State,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode},
     Json,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    api::ApiResponse,
+    auth::EitherAuth,
     db::repositories::{
         EventRepository, IssueRepository, IssueUpsert, ProjectRepository, ReplayRepository,
     },
@@ -633,6 +635,55 @@ pub async fn ingest(
     ))
 }
 
+#[derive(Debug, Serialize)]
+pub struct EventResolveResponse {
+    pub event_id: String,
+    pub issue_id: String,
+    pub project_id: String,
+}
+
+/// GET /api/v1/events/:event_id
+///
+/// Resolve the SDK-provided client `event_id` to its issue and project, so a
+/// notification that only carries `event_id` can deep-link to the dashboard.
+///
+/// Enforces the same org/project access check as `issues::get_event`, but
+/// returns 404 (not 403) when the caller cannot access the owning project, so
+/// this endpoint never confirms whether an event id exists for projects the
+/// caller cannot see.
+pub async fn resolve(
+    State(state): State<AppState>,
+    auth: EitherAuth,
+    Path(event_id): Path<String>,
+) -> AppResult<Json<ApiResponse<EventResolveResponse>>> {
+    let not_found = || AppError::NotFound(format!("Event {} not found", event_id));
+
+    let event = EventRepository::find_by_event_id(&state.db, &event_id)
+        .await?
+        .ok_or_else(not_found)?;
+
+    let issue = IssueRepository::find_by_id(&state.db, &event.issue_id)
+        .await?
+        .ok_or_else(not_found)?;
+
+    let project = ProjectRepository::find_by_id(&state.db, &issue.project_id)
+        .await?
+        .ok_or_else(not_found)?;
+
+    if !auth.can_access_project(&state.db, &project).await {
+        tracing::warn!(event_id = %event_id, "Access denied resolving event");
+        return Err(not_found());
+    }
+
+    Ok(Json(ApiResponse {
+        data: EventResolveResponse {
+            event_id: event.event_id,
+            issue_id: issue.id,
+            project_id: project.id,
+        },
+    }))
+}
+
 /// Extract API key from Authorization header or X-API-Key header
 pub fn extract_api_key(headers: &HeaderMap) -> AppResult<String> {
     // Support X-API-Key header (used by @bugwatch/core SDK)
@@ -845,6 +896,21 @@ mod tests {
         let id = json["data"]["id"].as_str().unwrap().to_string();
         let key = json["data"]["api_key"].as_str().unwrap().to_string();
         (id, key)
+    }
+
+    async fn ingest_event(app: &axum::Router, api_key: &str, event_id: &str) {
+        let payload = format!(
+            r#"{{"event_id":"{}","timestamp":"2024-01-01T00:00:00Z","level":"error","exception":{{"type":"TestError","value":"test error","stacktrace":[]}}}}"#,
+            event_id
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/events")
+            .header("content-type", "application/json")
+            .header("x-api-key", api_key)
+            .body(Body::from(payload))
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap();
     }
 
     #[tokio::test]
@@ -1239,6 +1305,72 @@ mod tests {
         assert_eq!(
             app.oneshot(req).await.unwrap().status(),
             StatusCode::ACCEPTED
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_after_ingest_returns_issue_and_project() {
+        let app = make_app().await;
+        let token = signup_and_get_token(&app, "ev_resolve_ok@example.com").await;
+        let (project_id, api_key) = create_project_with_key(&app, &token).await;
+        ingest_event(&app, &api_key, "evt-resolve-001").await;
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/events/evt-resolve-001")
+            .header("authorization", format!("Bearer {}", token))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["data"]["event_id"].as_str(), Some("evt-resolve-001"));
+        assert_eq!(
+            json["data"]["project_id"].as_str(),
+            Some(project_id.as_str())
+        );
+        assert!(json["data"]["issue_id"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn resolve_unknown_event_id_returns_404() {
+        let app = make_app().await;
+        let token = signup_and_get_token(&app, "ev_resolve_404@example.com").await;
+        create_project_with_key(&app, &token).await;
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/events/nonexistent-event-id")
+            .header("authorization", format!("Bearer {}", token))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(req).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_other_org_event_returns_404() {
+        let app = make_app().await;
+        let owner_token = signup_and_get_token(&app, "ev_resolve_owner@example.com").await;
+        let (_, api_key) = create_project_with_key(&app, &owner_token).await;
+        ingest_event(&app, &api_key, "evt-resolve-other-org").await;
+
+        let outsider_token = signup_and_get_token(&app, "ev_resolve_outsider@example.com").await;
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/events/evt-resolve-other-org")
+            .header("authorization", format!("Bearer {}", outsider_token))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(req).await.unwrap().status(),
+            StatusCode::NOT_FOUND
         );
     }
 

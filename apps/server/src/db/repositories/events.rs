@@ -44,7 +44,6 @@ impl EventRepository {
             .map_err(Into::into)
     }
 
-    #[allow(dead_code)]
     pub async fn find_by_event_id(pool: &DbPool, event_id: &str) -> Result<Option<Event>> {
         sqlx::query_as::<_, Event>("SELECT * FROM events WHERE event_id = $1")
             .bind(event_id)

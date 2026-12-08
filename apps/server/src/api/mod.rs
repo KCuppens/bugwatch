@@ -71,6 +71,8 @@ pub fn router() -> Router<AppState> {
         .route("/openapi.yaml", get(serve_openapi_spec))
         // Event ingestion
         .route("/events", post(events::ingest))
+        // Resolve a client event_id to its issue/project (for notification deep-links)
+        .route("/events/:event_id", get(events::resolve))
         // Transaction ingestion (performance monitoring)
         .route("/transactions", post(performance::ingest_transaction))
         // Server metrics ingestion (agent pushes here)
