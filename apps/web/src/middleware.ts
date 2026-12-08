@@ -50,6 +50,13 @@ async function checkSession(req: NextRequest): Promise<"verified" | "cookie_pres
 export async function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
 
+  // Self-hosted builds have no landing page: send "/" straight to where the visitor ends up
+  // (dashboard or login) in one redirect, instead of "/" -> /dashboard -> /login.
+  if (pathname === "/" && process.env.NEXT_PUBLIC_DEPLOYMENT_MODE !== "saas") {
+    const status = await checkSession(req);
+    return NextResponse.redirect(new URL(status === "none" ? "/login" : "/dashboard", req.url));
+  }
+
   if (PROTECTED_PREFIXES.some((p) => pathname.startsWith(p))) {
     // Allow if cookie exists (verified OR unverified). The client-side AuthGuard
     // handles the real auth check and redirects to /login on a 401.
@@ -87,6 +94,7 @@ export async function middleware(req: NextRequest) {
 
 export const config = {
   matcher: [
+    "/",
     "/welcome",
     "/welcome/:path*",
     "/dashboard/:path*",
